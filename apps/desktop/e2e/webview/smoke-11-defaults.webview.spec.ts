@@ -39,6 +39,26 @@ async function waitFrames(page: Page, frames: number): Promise<void> {
   );
 }
 
+/**
+ * 陽性対照の失敗の切り分け用。window に届いた keydown を sessionStorage に記録する(再読み込みの後も読める)。
+ * 抑止の無効化は後続のリスナーを止めるため、それより先に登録する。
+ */
+async function recordKeydowns(page: Page): Promise<() => Promise<string>> {
+  await page.evaluate(() => {
+    const name = "bfE2eKeydowns";
+    sessionStorage.removeItem(name);
+    window.addEventListener(
+      "keydown",
+      (event) => {
+        sessionStorage.setItem(name, `${sessionStorage.getItem(name) ?? ""}[${event.key} ctrl=${event.ctrlKey}]`);
+      },
+      { capture: true },
+    );
+  });
+  return () =>
+    page.evaluate(() => `hasFocus=${document.hasFocus()} keydown=${sessionStorage.getItem("bfE2eKeydowns") ?? "なし"}`);
+}
+
 test.describe("スモーク 11: ブラウザ既定動作の抑止(webview)", () => {
   test("スモーク 11.6 F5 の連打・Ctrl+R・Ctrl+F5 で既定動作が抑止され、再読み込みされず編集内容が残る", async ({ app }) => {
     const { page, debuggerPage, host } = app;
@@ -81,18 +101,29 @@ test.describe("スモーク 11: ブラウザ既定動作の抑止(webview)", () 
     expect(await debuggerPage.sourceText()).toBe(edited);
   });
 
-  test("スモーク 11.6 陽性対照: アプリの抑止を無効にすると、Ctrl+R で再読み込みされて目印が消える", async ({ app }) => {
+  test("スモーク 11.6 陽性対照: アプリの抑止を無効にすると、Ctrl+R で再読み込みされて目印が消える", async ({ app }, testInfo) => {
     const { page, debuggerPage, host } = app;
     await makeDirty(app);
 
     // 抑止を無効にする。Ctrl+R の keydown がアプリの抑止に届かなくなり、既定の再読み込みが起きるはず
+    const readKeydowns = await recordKeydowns(page);
     await bypassAppSuppression(page, ["keydown"]);
     const marker = await placeNavigationMarker(page);
 
+    const beforeSend = await readKeydowns();
     await host.sendKeys("^r");
 
     // 再読み込みされたことを検出する(目印が消え、遷移が 1 回以上)。検出できなければ 11.6 の検証は成り立たない
-    await expect.poll(() => marker.isIntact(), { timeout: 20_000 }).toBe(false);
+    try {
+      await expect.poll(() => marker.isIntact(), { timeout: 20_000 }).toBe(false);
+    } catch (error) {
+      // キーがページに届かなかったのか、届いたが再読み込みされなかったのかを CI のログに残す(成果物は期限切れになる)
+      const afterWait = await readKeydowns().catch((reason: unknown) => `読み取れません: ${String(reason)}`);
+      const description = `Ctrl+R の診断 送信前: ${beforeSend} / 待機後: ${afterWait}`;
+      console.log(description);
+      testInfo.annotations.push({ type: "diagnostic", description });
+      throw error;
+    }
     expect(marker.navigations, "ページの遷移の回数").toBeGreaterThanOrEqual(1);
     await expect(debuggerPage.editor).toBeVisible();
   });
