@@ -144,6 +144,8 @@
 - **Selected Approach**: リロードのキーは OS の入力(PowerShell の `AppActivate` と `SendKeys`)、右クリックは CDP のマウス入力、メニューの有無は UI Automation。11.6・11.7 と CSP にそれぞれ陽性対照を置く
 - **Rationale**: 「起きなかった」ことの検証を、入力が届くことの証明と組にする(要件 6.2、6.4、7.4)
 
+- **Update(#26)**: キーの送信は `SendKeys` から `SendInput` に変えた。CI で `^r` の `r` が `ctrlKey=false` で届き、再読み込みが起きないことがあった(`keydown=[Control ctrl=true][r ctrl=false]`)。Ctrl が落ちる理由は特定していない
+
 ### Generalization / Build vs Adopt / Simplification
 - **Generalization**: OS の操作(版・タイトル・閉じる・キー・メニュー)は 1 本の PowerShell スクリプトの「動作」の切り替えにまとめ、Node 側は 1 つの薄い窓口(`WindowsHost`)にする
 - **Adopt**: Playwright の CDP 接続、ブラウザのスイートの `DebuggerPage`・`probes`・`focusRing`、PowerShell 標準の `WScript.Shell`・`System.Windows.Forms.SendKeys`・`System.Windows.Automation`。新しい npm 依存は追加しない

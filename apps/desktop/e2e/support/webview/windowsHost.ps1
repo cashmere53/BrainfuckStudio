@@ -3,7 +3,8 @@
 #   runtime : WebView2 の版(EdgeUpdate の pv。HKLM の WOW6432Node、HKCU の順)
 #   window  : プロセスの主ウィンドウ(表示中で所有者の無いトップレベル)のタイトル
 #   close   : 主ウィンドウへ WM_SYSCOMMAND/SC_CLOSE を送る(× ボタンと同じ OS の経路)
-#   keys    : 前面化(AppActivate → 復元と入力の接続による前面化)し、前面になったら SendKeys を送る。前面にならなければ何も送らない
+#   keys    : 前面化(AppActivate → 復元と入力の接続による前面化)し、前面になったら SendInput でキーを送る。前面にならなければ何も送らない。
+#             記法は SendKeys の一部だけ(修飾は ^、キーは英小文字 1 文字・{F5}・{ESC}、{F5 10} は繰り返し)
 #   menu    : 対象プロセスと子孫に属する既定のコンテキストメニューの有無。メニューは主ウィンドウの UIA の子に現れないため、
 #             Win32 で列挙したプロセスツリー内の Chrome_WidgetWin_* の可視の最上位ウィンドウ(主ウィンドウ以外)の UIA 部分木の Menu を見る
 param(
@@ -84,6 +85,61 @@ public static class BfHostWin32
 
     [DllImport("user32.dll")]
     public static extern IntPtr SetFocus(IntPtr hWnd);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT
+    {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KEYBDINPUT
+    {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    // INPUT の大きさは共用体の最大の要素(MOUSEINPUT)で決まるため、使わなくても定義に含める
+    [StructLayout(LayoutKind.Explicit)]
+    private struct INPUTUNION
+    {
+        [FieldOffset(0)]
+        public MOUSEINPUT mi;
+        [FieldOffset(0)]
+        public KEYBDINPUT ki;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INPUT
+    {
+        public uint type;
+        public INPUTUNION u;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
+    // 1 つのキーの押下または解放を送る。送れなければ false
+    public static bool SendKey(ushort virtualKey, bool up)
+    {
+        INPUT[] inputs = new INPUT[1];
+        inputs[0].type = 1; // INPUT_KEYBOARD
+        inputs[0].u.ki.wVk = virtualKey;
+        inputs[0].u.ki.wScan = (ushort)MapVirtualKey(virtualKey, 0);
+        inputs[0].u.ki.dwFlags = up ? 2u : 0u; // KEYEVENTF_KEYUP
+        return SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT))) == 1;
+    }
 
     private const uint GW_OWNER = 4;
     private const uint WM_SYSCOMMAND = 0x0112;
@@ -309,14 +365,61 @@ function Get-ForegroundProcessName {
     return $process.ProcessName
 }
 
+# キーの記法を、修飾の有無・仮想キーコード・回数に分ける
+function ConvertFrom-KeyNotation([string]$Notation) {
+    if ($Notation -cnotmatch '^(?<ctrl>\^)?(?:(?<letter>[a-z])|\{(?<name>F5|ESC)(?: (?<count>[1-9][0-9]?))?\})$') {
+        throw "対応していないキーの記法です: $Notation"
+    }
+    if ($Matches.ContainsKey('letter')) {
+        $virtualKey = [int][char]$Matches['letter'].ToUpperInvariant()
+    } else {
+        $virtualKey = @{ F5 = 0x74; ESC = 0x1B }[$Matches['name']]
+    }
+    $count = 1
+    if ($Matches.ContainsKey('count')) {
+        $count = [int]$Matches['count']
+    }
+    return @{ Ctrl = $Matches.ContainsKey('ctrl'); VirtualKey = [uint16]$virtualKey; Count = $count }
+}
+
+function Send-Key([uint16]$VirtualKey, [bool]$Up) {
+    if (-not [BfHostWin32]::SendKey($VirtualKey, $Up)) {
+        throw 'SendInput でキーを送れませんでした'
+    }
+}
+
+# Ctrl は対象のキーと分けて送り、前後に間隔を置いて押し続ける。SendKeys の一括の送信では、CI で
+# 文字キーに Ctrl の修飾が付かずに届くことがあった(#26)
+function Send-Keystroke([hashtable]$Stroke) {
+    $control = [uint16]0x11
+    try {
+        if ($Stroke.Ctrl) {
+            Send-Key $control $false
+            Start-Sleep -Milliseconds 50
+        }
+        for ($i = 0; $i -lt $Stroke.Count; $i += 1) {
+            Send-Key $Stroke.VirtualKey $false
+            Start-Sleep -Milliseconds 10
+            Send-Key $Stroke.VirtualKey $true
+            Start-Sleep -Milliseconds 10
+        }
+    } finally {
+        # 途中で失敗しても Ctrl を押したままにしない
+        if ($Stroke.Ctrl) {
+            Start-Sleep -Milliseconds 50
+            [void][BfHostWin32]::SendKey($control, $true)
+        }
+    }
+}
+
 function Invoke-Keys {
+    $stroke = ConvertFrom-KeyNotation $Keys
     $handle = Get-MainWindowHandle
     if ($handle.ToInt64() -eq 0) {
         Write-KeysResult $false '主ウィンドウが見つかりません'
         return
     }
     $target = [uint32]$ProcessId
-    Add-Type -AssemblyName System.Windows.Forms
     $shell = New-Object -ComObject WScript.Shell
     # (1) 従来どおり AppActivate。戻り値は判定に使わず、前面の確認で判定する(最小化からの復帰には時間がかかる)
     [void]$shell.AppActivate($ProcessId)
@@ -340,7 +443,9 @@ function Invoke-Keys {
         Write-KeysResult $false '送信の直前に前面が変わりました'
         return
     }
-    [System.Windows.Forms.SendKeys]::SendWait($Keys)
+    Send-Keystroke $stroke
+    # SendInput は処理の完了を待たないため、少し置いてから前面を確かめる
+    Start-Sleep -Milliseconds 100
     # 送信の後にも確かめる。前面が変わっていれば、キーは別のウィンドウへ届いた可能性がある
     if ([BfHostWin32]::ForegroundProcessId() -ne $target) {
         Write-KeysResult $false '送信の後に前面が変わりました(キーが別のウィンドウへ届いた可能性があります)'
